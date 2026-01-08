@@ -17,7 +17,7 @@
   const state = {
     items: [],
     total: 0,
-    limit: 100,
+    limit: 50,
     offset: 0,
     sort: { key: 'update_time', dir: 'desc' },
     filterText: '',
@@ -46,6 +46,8 @@
   const htmlEscape = (s) => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;','\'':'&#39;'}[m]));
   const ORIGIN = location.origin.includes('chat.openai.com') ? 'https://chatgpt.com' : location.origin;
   const apiUrl = (path) => path.startsWith('http') ? path : `${ORIGIN}${path}`;
+  const textEncoder = new TextEncoder();
+  const PAGE_SIZE = 100;
 
   // NEW: persistence helpers and backoff + FS utils
   function supportsFS() {
@@ -120,6 +122,20 @@
       .replace(/\s+/g,'-').replace(/[^a-z0-9-]/g,'-').replace(/-+/g,'-').replace(/^-+|-+$/g,'');
     return s.slice(0, 80) || 'conversation';
   };
+  const CRC_TABLE = (() => {
+    const table = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      table[n] = c >>> 0;
+    }
+    return table;
+  })();
+  function crc32(bytes) {
+    let crc = 0 ^ -1;
+    for (let i = 0; i < bytes.length; i++) crc = (crc >>> 8) ^ CRC_TABLE[(crc ^ bytes[i]) & 0xFF];
+    return (crc ^ -1) >>> 0;
+  }
   const dateStrFromTs = (ts) => {
     if (ts === undefined || ts === null || ts === '') return null;
     try {
@@ -407,8 +423,10 @@ tbody tr:hover { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
       </div>
     </div>
     <div class="toolbar">
-      <button class="btn" id="btn-refresh">Refresh List</button>
+      <button class="btn" id="btn-refresh">Fetch Chats</button>
       <input class="input" id="search" type="search" placeholder="Filter by title…" aria-label="Filter by title">
+      <span class="label">Max chats</span>
+      <input class="number" id="fetch-limit" type="number" min="1" max="5000" value="50" aria-label="Maximum conversations to fetch">
       <span class="label">Concurrency</span>
       <input class="number" id="concurrency" type="number" min="1" max="5" value="3" aria-label="Concurrency (1-5)">
     </div>
@@ -476,6 +494,7 @@ tbody tr:hover { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
     btnMore: shadow.getElementById('btn-more'),
     pager: shadow.getElementById('pager'),
     searchInput: shadow.getElementById('search'),
+    limitInput: shadow.getElementById('fetch-limit'),
     concurrencyInput: shadow.getElementById('concurrency'),
     sortHeaders: Array.from(shadow.querySelectorAll('thead th')),
   };
@@ -485,6 +504,15 @@ tbody tr:hover { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
     const parsed = input ? parseInt(input.value, 10) : NaN;
     const safe = clamp(Number.isNaN(parsed) ? state.concurrency : parsed, 1, 5);
     state.concurrency = safe;
+    if (input && input.value !== String(safe)) input.value = String(safe);
+    return safe;
+  }
+
+  function getFetchLimitValue() {
+    const input = dom.limitInput;
+    const parsed = input ? parseInt(input.value, 10) : NaN;
+    const safe = clamp(Number.isNaN(parsed) ? state.limit : parsed, 1, 5000);
+    state.limit = safe;
     if (input && input.value !== String(safe)) input.value = String(safe);
     return safe;
   }
@@ -584,7 +612,7 @@ tbody tr:hover { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
     return out;
   }
 
-  async function fetchConversationsForGizmo(gizmo, onProgress) {
+  async function fetchConversationsForGizmo(gizmo, onProgress, maxCount) {
     const results = [];
     let cursor = 0;
     while (true) {
@@ -603,6 +631,10 @@ tbody tr:hover { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
         });
       }
       if (typeof onProgress === 'function') onProgress(results.length);
+      if (maxCount && results.length >= maxCount) {
+        if (results.length > maxCount) results.length = maxCount;
+        break;
+      }
       const nextCur = (data && (data.cursor ?? data.next_cursor ?? data.next)) ?? null;
       if (nextCur == null || nextCur === '' || nextCur === cursor || items.length === 0) break;
       cursor = nextCur;
@@ -613,14 +645,27 @@ tbody tr:hover { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
 
   // 7) List fetching + pager
   async function fetchList(offset = 0, append = false) {
-    const url = `/backend-api/conversations?offset=${offset}&limit=${state.limit}&order=updated&is_archived=false&is_starred=false`;
+    const maxFetch = getFetchLimitValue();
+    const already = append ? state.items.length : 0;
+    if (already >= maxFetch) {
+      state.total = maxFetch;
+      state.isFetching = false;
+      updateSummary();
+      setFetchProgress(state.items.length, state.total || state.limit || state.items.length, { status: 'idle' });
+      return;
+    }
+    const remaining = Math.max(1, maxFetch - already);
+    const pageLimit = Math.min(PAGE_SIZE, remaining);
+    const url = `/backend-api/conversations?offset=${offset}&limit=${pageLimit}&order=updated&is_archived=false&is_starred=false`;
     state.isFetching = true;
     updateSummary();
-    setFetchProgress(state.items.length, state.total || state.items.length, { status: 'fetching' });
+    setFetchProgress(state.items.length, state.total || state.limit || state.items.length, { status: 'fetching' });
     try {
       const data = await fetchJSONWithRetries(url, { method: 'GET' });
       const items = Array.isArray(data?.items) ? data.items : [];
-      state.total = typeof data?.total === 'number' ? data.total : items.length;
+      const remoteTotal = typeof data?.total === 'number' ? data.total : items.length;
+      const totalForDisplay = (remoteTotal === undefined || remoteTotal === null) ? maxFetch : remoteTotal;
+      state.total = Math.min(maxFetch, totalForDisplay);
       state.offset = offset;
       const normalized = items.map(it => ({
         id: it.id,
@@ -631,6 +676,7 @@ tbody tr:hover { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
       }));
       if (append) state.items.push(...normalized);
       else state.items = normalized;
+      if (state.items.length > maxFetch) state.items = state.items.slice(0, maxFetch);
       updateCount();
       sortItems();
       renderRows();
@@ -649,7 +695,7 @@ tbody tr:hover { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
     } catch (err) {
       state.isFetching = false;
       const message = err && err.message ? err.message : String(err);
-      setFetchProgress(state.items.length, state.total || state.items.length, { status: 'error', message });
+      setFetchProgress(state.items.length, state.total || state.limit || state.items.length, { status: 'error', message });
       updateSummary('Fetch failed. See console for details.');
       throw err;
     }
@@ -677,57 +723,68 @@ tbody tr:hover { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
     state.total = 0;
     state.gizmos = [];
     state.projectsCount = 0;
+    const maxFetch = getFetchLimitValue();
     renderRows();
     updateCount();
     updateSummary('Fetching conversations…');
-    setFetchProgress(0, 0, { status: 'fetching' });
+    setFetchProgress(0, maxFetch, { status: 'fetching' });
 
     let summaryError = false;
     try {
       await fetchList(0, false);
       state.isFetching = true;
       updateSummary('Fetching conversations…');
-      setFetchProgress(state.items.length, state.total || state.items.length, { status: 'fetching' });
-      while (true) {
+      setFetchProgress(state.items.length, state.total || maxFetch, { status: 'fetching' });
+      while (state.items.length < maxFetch) {
         const prev = state.items.length;
         const totalKnown = typeof state.total === 'number' && state.total > 0;
         if (totalKnown && prev >= state.total) break;
+        if (prev >= maxFetch) break;
         await fetchList(prev, true);
         state.isFetching = true;
         updateSummary('Fetching conversations…');
         const fetched = state.items.length - prev;
-        setFetchProgress(state.items.length, state.total || state.items.length, { status: 'fetching' });
+        setFetchProgress(state.items.length, state.total || maxFetch, { status: 'fetching' });
         if (totalKnown) {
-          if (state.items.length >= state.total) break;
+          if (state.items.length >= state.total || state.items.length >= maxFetch) break;
         } else {
-          if (fetched <= 0 || fetched < state.limit) break;
+          const expectedBatch = Math.min(PAGE_SIZE, Math.max(1, maxFetch - prev));
+          if (fetched <= 0 || fetched < expectedBatch || state.items.length >= maxFetch) break;
         }
       }
-      const globalItems = state.items.slice();
+      const globalItems = state.items.slice(0, maxFetch);
 
-      const gizmos = await fetchGizmos();
-      state.gizmos = gizmos;
-      state.projectsCount = gizmos.length;
+      let projOut = [];
+      const remainingForProjects = Math.max(0, maxFetch - globalItems.length);
+      if (remainingForProjects > 0) {
+        const gizmos = await fetchGizmos();
+        state.gizmos = gizmos;
+        state.projectsCount = gizmos.length;
 
-      const baseLoaded = globalItems.length;
-      let loaded = 0;
-      const projOut = [];
-      let idx = 0;
-      const workers = getConcurrencyValue();
-      async function worker() {
-        while (true) {
-          const i = idx++;
-          if (i >= gizmos.length) break;
-          const g = gizmos[i];
-          const convs = await fetchConversationsForGizmo(g, (n) => {
-            setFetchProgress(baseLoaded + loaded + n, undefined, { status: 'fetching' });
-          });
-          loaded += convs.length;
-          projOut.push(...convs);
-          setFetchProgress(baseLoaded + loaded, undefined, { status: 'fetching' });
+        const baseLoaded = globalItems.length;
+        let loaded = 0;
+        let idx = 0;
+        const workers = getConcurrencyValue();
+        async function worker() {
+          while (true) {
+            const i = idx++;
+            if (i >= gizmos.length) break;
+            const g = gizmos[i];
+            const capacity = Math.max(0, maxFetch - (baseLoaded + loaded));
+            if (capacity <= 0) break;
+            const convs = await fetchConversationsForGizmo(g, (n) => {
+              setFetchProgress(Math.min(baseLoaded + loaded + n, maxFetch), maxFetch, { status: 'fetching' });
+            }, capacity);
+            loaded += convs.length;
+            projOut.push(...convs);
+            setFetchProgress(Math.min(baseLoaded + loaded, maxFetch), maxFetch, { status: 'fetching' });
+          }
         }
+        await Promise.all(Array.from({ length: workers }, worker));
+      } else {
+        state.gizmos = [];
+        state.projectsCount = 0;
       }
-      await Promise.all(Array.from({ length: workers }, worker));
 
       const merged = new Map();
       for (const it of globalItems) {
@@ -742,10 +799,11 @@ tbody tr:hover { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
         }
       }
       state.items = Array.from(merged.values());
-      state.total = state.items.length;
+      sortItems();
+      if (state.items.length > maxFetch) state.items = state.items.slice(0, maxFetch);
+      state.total = Math.min(maxFetch, state.items.length);
 
       updateCount();
-      sortItems();
       for (const it of state.items) {
         if (persisted.get(it.id)?.status === 'downloaded') {
           state.downloadStatus.set(it.id, 'downloaded');
@@ -753,11 +811,11 @@ tbody tr:hover { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
       }
       renderRows();
       persistNow();
-      setFetchProgress(state.items.length, state.total, { status: 'idle' });
+      setFetchProgress(state.items.length, state.total || maxFetch, { status: 'idle' });
       if (dom.pager) dom.pager.style.display = 'none';
     } catch (err) {
       const message = err && err.message ? err.message : String(err);
-      setFetchProgress(state.items.length, state.total || state.items.length, { status: 'error', message });
+      setFetchProgress(state.items.length, state.total || maxFetch, { status: 'error', message });
       summaryError = true;
       updateSummary('Fetch failed. See console for details.');
       console.error(err);
@@ -779,9 +837,11 @@ tbody tr:hover { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
       return;
     }
     if (state.isFetching) { summary.textContent = 'Fetching conversations…'; return; }
+    if (!state.items.length) { summary.textContent = `Ready. Click "Fetch Chats" to load up to ${state.limit} conversations.`; return; }
     const total = state.items.length;
     const projects = state.projectsCount || (state.gizmos ? state.gizmos.length : 0);
-    summary.textContent = `Loaded ${total} conversations across ${projects} projects`;
+    const limit = state.total || state.limit || total;
+    summary.textContent = `Loaded ${total} of ${limit} conversations across ${projects} projects`;
   }
 
   function setFetchProgress(done, total, options = {}) {
@@ -981,7 +1041,9 @@ tbody tr:hover { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
 
   dom.btnClose?.addEventListener('click', () => { host.remove(); });
 
+  dom.limitInput?.addEventListener('change', () => { getFetchLimitValue(); });
   dom.concurrencyInput?.addEventListener('change', () => { getConcurrencyValue(); });
+  getFetchLimitValue();
   getConcurrencyValue();
 
   // 10) Conversion queue with adjustable concurrency
@@ -1029,9 +1091,12 @@ tbody tr:hover { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
       ptext.textContent = safeTotal ? `Ready to save ${safeTotal} file${safeTotal === 1 ? '' : 's'}` : 'Nothing to save';
     } else if (status === 'waiting') {
       ptext.textContent = 'Waiting for folder selection…';
+    } else if (status === 'bundling') {
+      const totalLabel = safeTotal || '…';
+      ptext.textContent = `Bundling zip… (${done} of ${totalLabel})`;
     } else if (status === 'saving') {
       const totalLabel = safeTotal || '…';
-      ptext.textContent = `Saving… (${done} of ${totalLabel})`;
+      ptext.textContent = message || `Saving… (${done} of ${totalLabel})`;
     } else if (status === 'done') {
       ptext.textContent = `Saved ${done} of ${safeTotal} file${safeTotal === 1 ? '' : 's'}`;
     } else if (status === 'error') {
@@ -1159,105 +1224,196 @@ tbody tr:hover { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
     return state.dirHandle;
   }
 
-  async function downloadAllToFolder(items, onProgress) {
-    const dir = await ensureDir();
-    if (!dir) throw new Error('No folder selected');
-    let done = 0;
+  function zipFilename() {
+    const d = new Date();
+    const pad = (n) => `${n}`.padStart(2, '0');
+    return `chatgpt-conversations-${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.zip`;
+  }
+
+  function dosDateTime(date = new Date()) {
+    const yr = Math.max(1980, date.getFullYear());
+    const dosDate = ((yr - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate();
+    const dosTime = (date.getHours() << 11) | (date.getMinutes() << 5) | Math.floor(date.getSeconds() / 2);
+    return { dosDate, dosTime };
+  }
+
+  function buildZip(entries, onProgress) {
+    let offset = 0;
+    const locals = [];
+    const centrals = [];
+    let processed = 0;
+
+    for (const entry of entries) {
+      const nameBytes = textEncoder.encode(entry.name);
+      const data = entry.data instanceof Uint8Array ? entry.data : textEncoder.encode(String(entry.data || ''));
+      const { dosDate, dosTime } = dosDateTime(entry.mtime instanceof Date ? entry.mtime : new Date());
+      const crc = crc32(data);
+      const size = data.length;
+
+      const local = new Uint8Array(30 + nameBytes.length + size);
+      const lv = new DataView(local.buffer);
+      lv.setUint32(0, 0x04034b50, true); // local file header signature
+      lv.setUint16(4, 20, true);         // version needed to extract
+      lv.setUint16(6, 0, true);          // general purpose bit flag
+      lv.setUint16(8, 0, true);          // compression method: store
+      lv.setUint16(10, dosTime, true);
+      lv.setUint16(12, dosDate, true);
+      lv.setUint32(14, crc, true);
+      lv.setUint32(18, size, true);      // compressed size
+      lv.setUint32(22, size, true);      // uncompressed size
+      lv.setUint16(26, nameBytes.length, true);
+      lv.setUint16(28, 0, true);         // extra field length
+      local.set(nameBytes, 30);
+      local.set(data, 30 + nameBytes.length);
+      locals.push(local);
+
+      const central = new Uint8Array(46 + nameBytes.length);
+      const cv = new DataView(central.buffer);
+      cv.setUint32(0, 0x02014b50, true); // central file header signature
+      cv.setUint16(4, 20, true);         // version made by
+      cv.setUint16(6, 20, true);         // version needed to extract
+      cv.setUint16(8, 0, true);          // general purpose bit flag
+      cv.setUint16(10, 0, true);         // compression method: store
+      cv.setUint16(12, dosTime, true);
+      cv.setUint16(14, dosDate, true);
+      cv.setUint32(16, crc, true);
+      cv.setUint32(20, size, true);      // compressed size
+      cv.setUint32(24, size, true);      // uncompressed size
+      cv.setUint16(28, nameBytes.length, true);
+      cv.setUint16(30, 0, true);         // extra length
+      cv.setUint16(32, 0, true);         // file comment length
+      cv.setUint16(34, 0, true);         // disk number start
+      cv.setUint16(36, 0, true);         // internal file attrs
+      cv.setUint32(38, 0, true);         // external file attrs
+      cv.setUint32(42, offset, true);    // relative offset of local header
+      central.set(nameBytes, 46);
+      centrals.push(central);
+
+      offset += local.length;
+      if (onProgress) onProgress(++processed, entries.length);
+    }
+
+    const centralSize = centrals.reduce((sum, arr) => sum + arr.length, 0);
+    const centralOffset = offset;
+    const end = new Uint8Array(22);
+    const ev = new DataView(end.buffer);
+    ev.setUint32(0, 0x06054b50, true); // end of central dir signature
+    ev.setUint16(4, 0, true);          // number of this disk
+    ev.setUint16(6, 0, true);          // disk with start of central dir
+    ev.setUint16(8, entries.length, true);  // entries on this disk
+    ev.setUint16(10, entries.length, true); // total entries
+    ev.setUint32(12, centralSize, true);    // size of central dir
+    ev.setUint32(16, centralOffset, true);  // offset of central dir
+    ev.setUint16(20, 0, true);              // zip comment length
+
+    const totalSize = offset + centralSize + end.length;
+    const out = new Uint8Array(totalSize);
+    let cursor = 0;
+    for (const part of locals) { out.set(part, cursor); cursor += part.length; }
+    for (const part of centrals) { out.set(part, cursor); cursor += part.length; }
+    out.set(end, cursor);
+    return new Blob([out], { type: 'application/zip' });
+  }
+
+  async function saveBlobWithPicker(blob, suggestedName) {
+    if (!window.showSaveFilePicker) return false;
+    try {
+      const handle = await window.showSaveFilePicker({
+        suggestedName,
+        types: [{ description: 'ZIP archive', accept: { 'application/zip': ['.zip'] } }]
+      });
+      const writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function writeZipToDir(dir, name, blob) {
+    await withBackoff(async () => {
+      const fh = await dir.getFileHandle(name, { create: true });
+      const w = await fh.createWritable();
+      await w.write(blob);
+      await w.close();
+    });
+  }
+
+  async function downloadZipViaAnchor(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
+  function buildZipEntries(items) {
+    const usedNames = new Set();
+    const entries = [];
     for (const it of items) {
-      // skip if already persisted as downloaded
-      if (persisted.get(it.id)?.status === 'downloaded') {
-        state.downloadStatus.set(it.id, 'downloaded');
-        refreshRowDL(it.id);
-        if (onProgress) onProgress(++done);
-        continue;
-      }
       const md = state.mdMap.get(it.id);
-      if (!md) { if (onProgress) onProgress(++done); continue; }
-      const name = filenameFor(it);
-      try {
-        await withBackoff(async () => {
-          const fh = await dir.getFileHandle(name, { create: true });
-          const w = await fh.createWritable();
-          await w.write(md);
-          await w.close();
-        });
-        state.downloadStatus.set(it.id, 'downloaded');
-        state.errors.delete(it.id);
-      } catch (e) {
-        state.errors.set(it.id, e.message || String(e));
+      if (!md) continue;
+      let base = filenameFor(it);
+      let name = base;
+      let n = 1;
+      while (usedNames.has(name)) {
+        const dot = base.lastIndexOf('.');
+        const stem = dot > 0 ? base.slice(0, dot) : base;
+        const ext = dot > 0 ? base.slice(dot) : '';
+        name = `${stem} (${n++})${ext}`;
       }
-      refreshRowDL(it.id);
-      persistNow();
-      await sleep(10);
-      if (onProgress) onProgress(++done);
+      usedNames.add(name);
+      entries.push({ id: it.id, name, data: textEncoder.encode(md) });
     }
+    return entries;
   }
 
-  async function downloadAllViaAnchors(items, onProgress) {
-    // Smaller batches and longer pauses reduce throttling
-    const BATCH = 5;
-    const PAUSE_MS = 2000;
-    let launched = 0;
-    let done = 0;
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
-      if (persisted.get(it.id)?.status === 'downloaded') {
-        state.downloadStatus.set(it.id, 'downloaded');
-        refreshRowDL(it.id);
-        if (onProgress) onProgress(++done);
-        continue;
-      }
-      const md = state.mdMap.get(it.id);
-      if (!md) { if (onProgress) onProgress(++done); continue; }
-      try {
-        await withBackoff(async () => {
-          const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = url; a.download = filenameFor(it);
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          // longer revoke window to avoid premature revocation
-          setTimeout(() => URL.revokeObjectURL(url), 10000);
-        });
-        state.downloadStatus.set(it.id, 'downloaded');
-        state.errors.delete(it.id);
-        refreshRowDL(it.id);
-        launched++;
-        if (launched % BATCH === 0) await sleep(PAUSE_MS); else await sleep(40);
-      } catch (e) {
-        state.errors.set(it.id, e.message || String(e));
-        refreshRowDL(it.id);
-      }
-      persistNow();
-      if (onProgress) onProgress(++done);
-    }
-  }
-
-  // NEW: unified entry. Prefer FS, fall back to anchors.
+  // NEW: unified entry. Zip everything, prefer FS save, fall back to anchor.
   async function saveAllPreferFS(items) {
-    // compute savable items (skip already-downloaded or without md)
     const savable = items.filter(it => {
       const persistedStatus = persisted.get(it.id)?.status;
       const already = persistedStatus === 'downloaded' || state.downloadStatus.get(it.id) === 'downloaded';
       return !already && !!state.mdMap.get(it.id);
     });
-    const total = savable.length;
-    setSaveProgress(0, total, { status: 'waiting' });
+    const entries = buildZipEntries(savable);
+    const total = entries.length;
+    if (!total) { setSaveProgress(0, 0, { status: 'ready' }); return; }
 
-    let progressed = 0;
-    const onProgress = (n) => {
-      progressed = n;
-      setSaveProgress(progressed, total, { status: 'saving' });
-    };
-
-    if (supportsFS()) {
-      const dir = await ensureDir();
-      if (dir) { await downloadAllToFolder(savable, onProgress); setSaveProgress(progressed, total, { status: 'done' }); return; }
+    let zipBlob;
+    setSaveProgress(0, total, { status: 'bundling' });
+    try {
+      zipBlob = buildZip(entries, (done, all) => setSaveProgress(done, all, { status: 'bundling' }));
+    } catch (e) {
+      setSaveProgress(0, total, { status: 'error', message: e.message || String(e) });
+      throw e;
     }
-    await downloadAllViaAnchors(savable, onProgress);
-    setSaveProgress(progressed, total, { status: 'done' });
+
+    const zipName = zipFilename();
+    setSaveProgress(total, total, { status: 'saving', message: 'Saving zip…' });
+    try {
+      let saved = false;
+      if (await saveBlobWithPicker(zipBlob, zipName)) saved = true;
+      else if (supportsFS()) {
+        const dir = await ensureDir();
+        if (dir) { await writeZipToDir(dir, zipName, zipBlob); saved = true; }
+      }
+      if (!saved) await downloadZipViaAnchor(zipBlob, zipName);
+
+      for (const entry of entries) {
+        state.downloadStatus.set(entry.id, 'downloaded');
+        state.errors.delete(entry.id);
+        refreshRowDL(entry.id);
+      }
+      persistNow();
+      setSaveProgress(total, total, { status: 'done' });
+    } catch (e) {
+      setSaveProgress(total, total, { status: 'error', message: e.message || String(e) });
+      throw e;
+    }
   }
 
   // 11) Download all: ensure detail meta, convert, then save
@@ -1520,13 +1676,7 @@ tbody tr:hover { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
   setConvertProgress(0, 0);
   try { showPreparingOverlay(false); } catch {}
   setSaveProgress(0, 0, { status: 'idle' });
-  setFetchProgress(0, 0, { status: 'idle' });
+  setFetchProgress(0, state.limit, { status: 'idle' });
   updateSummary();
-
-  // Initial fetch (global + projects)
-  refreshAll().catch(err => {
-    console.error('Failed to fetch conversations:', err);
-    try { if (dom.convertPText) dom.convertPText.textContent = 'Auth failed. Open any chat to refresh your session, then click "Refresh List".'; } catch {}
-  });
 
 })();
